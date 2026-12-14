@@ -15,11 +15,10 @@ import sys
 import types
 from typing import TYPE_CHECKING
 
-import numpy as np
-
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    import numpy as np
     from numpy.typing import NDArray
 
 __all__ = ["decode", "encode", "encode_with_lengths", "tokenize"]
@@ -27,7 +26,8 @@ __all__ = ["decode", "encode", "encode_with_lengths", "tokenize"]
 ARRAY_NDIM = 2
 
 
-def _compile(pattern: str) -> re.Pattern[str]:
+def compile_pattern(pattern: str) -> re.Pattern[str]:
+    """Compiles regex pattern, raising `ValueError` on a syntax error."""
     try:
         return re.compile(pattern)
     except re.error as e:
@@ -36,23 +36,10 @@ def _compile(pattern: str) -> re.Pattern[str]:
 
 def tokenize(pattern: str, text: str) -> list[str]:
     """Splits text into all non-overlapping matches of regex pattern."""
-    return [m.group() for m in _compile(pattern).finditer(text)]
+    return [m.group() for m in compile_pattern(pattern).finditer(text)]
 
 
-def _enclose(
-    ids: list[int], bos: int, eos: int, bos_after_first: bool, eos_before_last: bool
-) -> list[int]:
-    """Inserts BOS and EOS ids around `ids`, which must be long enough for the mode."""
-    if len(ids) < 1 + int(bos_after_first) + int(eos_before_last):
-        raise ValueError("Too few tokens")
-    head = ids[:1] if bos_after_first else []
-    rest = ids[len(head) :]
-    tail = rest[-1:] if eos_before_last else []
-    body = rest[: len(rest) - len(tail)]
-    return [*head, bos, *body, eos, *tail]
-
-
-def encode_with_lengths(
+def encode_with_lengths(  # noqa: PLR0913,PLR0917
     texts: Sequence[str],
     min_len: int,
     pattern: str,
@@ -85,20 +72,24 @@ def encode_with_lengths(
         ValueError: If a text has too few tokens for the chosen enclosing mode.
         KeyError: If a token is missing from `token_indices`.
     """
-    regex = _compile(pattern)
+    import numpy as np
+
+    regex = compile_pattern(pattern)
     index = dict(token_indices)
     bos_id, eos_id = index[bos], index[eos]
     pad_id = index.get(pad)
-    rows = [
-        _enclose(
-            [index[m.group()] for m in regex.finditer(text)],
-            bos_id,
-            eos_id,
-            bos_after_first,
-            eos_before_last,
-        )
-        for text in texts
-    ]
+
+    def enclose(ids: list[int]) -> list[int]:
+        """Inserts BOS and EOS ids around `ids`, which must be long enough for the mode."""
+        if len(ids) < 1 + int(bos_after_first) + int(eos_before_last):
+            raise ValueError("Too few tokens")
+        head = ids[:1] if bos_after_first else []
+        rest = ids[len(head) :]
+        tail = rest[-1:] if eos_before_last else []
+        body = rest[: len(rest) - len(tail)]
+        return [*head, bos_id, *body, eos_id, *tail]
+
+    rows = [enclose([index[m.group()] for m in regex.finditer(text)]) for text in texts]
     width = max([len(r) for r in rows], default=0)
     width = max(width, min_len)
     if pad_id is None and any(len(r) < width for r in rows):
@@ -109,7 +100,7 @@ def encode_with_lengths(
     return ids, np.array([len(r) for r in rows], dtype=np.int32)
 
 
-def encode(
+def encode(  # noqa: PLR0913,PLR0917
     texts: Sequence[str],
     min_len: int,
     pattern: str,
@@ -145,6 +136,8 @@ def decode(
         ValueError: If inputs is not 2-D.
         KeyError: If an index is missing from `decode_map`.
     """
+    import numpy as np
+
     arr = np.ascontiguousarray(inputs, dtype=np.int32)
     if arr.ndim != ARRAY_NDIM:
         raise ValueError("inputs must be 2-D")
@@ -157,13 +150,8 @@ def decode(
     ]
 
 
-def _register_submodule() -> None:
-    """Registers `retok._retok` with the functions of the compiled module."""
+if __name__ == "retok":
     module = types.ModuleType("retok._retok")
     module.tokenize = tokenize  # type: ignore[attr-defined]
     sys.modules[module.__name__] = module
     setattr(sys.modules[__name__], "_retok", module)  # noqa: B010
-
-
-if __name__ == "retok":
-    _register_submodule()
